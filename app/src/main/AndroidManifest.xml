@@ -19,7 +19,8 @@
         android:icon="@android:drawable/ic_dialog_alert"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.OnlyAlert">
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar"
+        
 
         <activity
             android:name=".MainActivity"
