@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Only Alert</string>
+    <string name="sos_button_text">SOS</string>
+    <string name="cancel_button_text">CANCEL SOS</string>
+    <string name="contacts_button_text">CONTACTS (1–20)</string>
+    <string name="lang_button_text">తెలుగు / English</string>
+    <string name="service_title">Only Alert Protection Active</string>
+    <string name="service_desc">Shake SOS &amp; Emergency Protection Running</string>
+</resources>
