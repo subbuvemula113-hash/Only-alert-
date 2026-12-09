@@ -1,268 +1,260 @@
 package com.onlyalert.safety
 
-import android.Manifest
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.Location
+import android.location.LocationManager
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
-import android.os.Bundle
+import android.os.IBinder
 import android.os.PowerManager
-import android.provider.Settings
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.telephony.SmsManager
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlin.math.sqrt
 
-class MainActivity : AppCompatActivity() {
+class OnlyAlertForegroundService : Service(), SensorEventListener {
 
-    private lateinit var tvAppTitle: TextView
-    private lateinit var btnToggleLang: Button
-    private lateinit var tvStatus: TextView
-    private lateinit var tvCountdown: TextView
-    private lateinit var btnSos: Button
-    private lateinit var btnCancelSos: Button
-    private lateinit var btnManageContacts: Button
-    private lateinit var btnPermissionsCheck: Button
-    private lateinit var tvContactsSummary: TextView
-    private lateinit var tvLocationSummary: TextView
+    private lateinit var sensorManager: SensorManager
+    private var accelerometer: Sensor? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
-    private val permissionRequestCode = 1001
+    private var lastShakeTime: Long = 0
+    private var lastAlertSentTime: Long = 0
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-
-        tvAppTitle = findViewById(R.id.tvAppTitle)
-        btnToggleLang = findViewById(R.id.btnToggleLang)
-        tvStatus = findViewById(R.id.tvStatus)
-        tvCountdown = findViewById(R.id.tvCountdown)
-        btnSos = findViewById(R.id.btnSos)
-        btnCancelSos = findViewById(R.id.btnCancelSos)
-        btnManageContacts = findViewById(R.id.btnManageContacts)
-        btnPermissionsCheck = findViewById(R.id.btnPermissionsCheck)
-        tvContactsSummary = findViewById(R.id.tvContactsSummary)
-        tvLocationSummary = findViewById(R.id.tvLocationSummary)
-
-        applyLanguageTexts()
-        refreshSummaryUi()
-
-        btnToggleLang.setOnClickListener {
-            val nextLang = if (PrefsManager.getLanguage(this) == "te") "en" else "te"
-            PrefsManager.setLanguage(this, nextLang)
-            applyLanguageTexts()
-            refreshSummaryUi()
-            startProtectionService()
-        }
-
-        btnSos.setOnClickListener {
-            tvCountdown.text = ""
-            SosAlertManager.triggerSosImmediately(this)
-            val isTe = PrefsManager.getLanguage(this) != "en"
-            tvStatus.text = if (isTe) "🚨 SOS యాక్టివ్ — సైరన్ & SMS అలర్ట్!" else "🚨 SOS ACTIVE — SIREN & SMS ALERT!"
-            Toast.makeText(
-                this,
-                if (isTe) "🚨 SOS అలర్ట్ ప్రారంభమైంది!" else "🚨 SOS Alert triggered!",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        btnCancelSos.setOnClickListener {
-            SosAlertManager.cancelAllSos(this)
-            tvCountdown.text = ""
-            applyLanguageTexts()
-            val isTe = PrefsManager.getLanguage(this) != "en"
-            Toast.makeText(
-                this,
-                if (isTe) "SOS ఆపివేయబడింది" else "SOS Cancelled",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        btnManageContacts.setOnClickListener {
-            showContactsDialog()
-        }
-
-        btnPermissionsCheck.setOnClickListener {
-            requestAllRequiredPermissions()
-            requestBatteryOptimizationExemption()
-            startProtectionService()
-        }
-
-        requestAllRequiredPermissions()
-        requestBatteryOptimizationExemption()
-        startProtectionService()
-
-        handleIncomingShakeIntent(intent)
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        startForeground(1001, buildNotification())
+        acquirePersistentWakeLock()
+        registerShakeSensor()
+        scheduleWatchdogAlarm()
     }
 
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        handleIncomingShakeIntent(intent)
+    private fun acquirePersistentWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "OnlyAlert:AlwaysOnShakeLock"
+                )
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(24 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
     }
 
-    override fun onResume() {
-        super.onResume()
-        refreshSummaryUi()
+    private fun registerShakeSensor() {
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        accelerometer?.let {
+            sensorManager.unregisterListener(this)
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
     }
 
-    private fun handleIncomingShakeIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(OnlyAlertForegroundService.EXTRA_SHAKE_TRIGGERED, false) == true) {
-            val isTe = PrefsManager.getLanguage(this) != "en"
-            tvStatus.text = if (isTe) "📳 షేక్ గుర్తించబడింది! 5 సెకన్లలో SOS..." else "📳 Shake detected! SOS in 5 seconds..."
-            SosAlertManager.startCountdown(
-                context = this,
-                onTick = { secondsLeft ->
-                    runOnUiThread {
-                        tvCountdown.text = if (secondsLeft > 0) "${secondsLeft}s" else ""
-                    }
-                },
-                onTriggered = {
-                    runOnUiThread {
-                        tvCountdown.text = ""
-                        tvStatus.text = if (isTe) "🚨 SOS యాక్టివ్ — SMS పంపబడింది!" else "🚨 SOS ACTIVE — SMS SENT!"
-                    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        createNotificationChannel()
+        startForeground(1001, buildNotification())
+        acquirePersistentWakeLock()
+        registerShakeSensor()
+        scheduleWatchdogAlarm()
+        return START_STICKY
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+
+        val x = event.values[0]
+        val y = event.values[1]
+        val z = event.values[2]
+
+        val gForce = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
+        if (gForce > 2.4) {
+            val now = System.currentTimeMillis()
+            if (now - lastShakeTime > 400) {
+                lastShakeTime = now
+                if (now - lastAlertSentTime > 10_000) {
+                    lastAlertSentTime = now
+                    acquirePersistentWakeLock()
+                    playEmergencySiren()
+                    vibrateAlert()
+                    sendEmergencySmsWithLocation()
                 }
-            )
-        }
-    }
-
-    private fun applyLanguageTexts() {
-        val isTe = PrefsManager.getLanguage(this) != "en"
-        tvAppTitle.text = if (isTe) "🛡️ Only Alert" else "🛡️ Only Alert"
-        btnToggleLang.text = if (isTe) "English" else "తెలుగు"
-        if (!SosAlertManager.isCountdownActive) {
-            tvStatus.text = if (isTe) {
-                "సిద్ధంగా ఉంది — 3 సార్లు షేక్ చేయండి లేదా SOS నొక్కండి"
-            } else {
-                "Ready — Shake 3 times or press SOS"
             }
         }
-        btnSos.text = "SOS"
-        btnCancelSos.text = if (isTe) "CANCEL SOS / ఆపండి" else "CANCEL SOS"
-        btnManageContacts.text = if (isTe) "ఎమర్జెన్సీ కాంటాక్ట్స్ (1–20)" else "Emergency Contacts (1–20)"
-        btnPermissionsCheck.text = if (isTe) {
-            "అనుమతులు & బ్యాటరీ సెట్టింగ్స్"
-        } else {
-            "Permissions & Battery Settings"
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun playEmergencySiren() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+        am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+
+        Thread {
+            try {
+                val tone = ToneGenerator(AudioManager.STREAM_ALARM, 100)
+                repeat(6) {
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 450)
+                    Thread.sleep(500)
+                }
+                tone.release()
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
+    private fun vibrateAlert() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator.vibrate(
+                    VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v.vibrate(VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(1000)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
-    private fun refreshSummaryUi() {
-        val isTe = PrefsManager.getLanguage(this) != "en"
-        val count = PrefsManager.getContacts(this).size
-        tvContactsSummary.text = if (isTe) {
-            "సేవ్ చేసిన ఎమర్జెన్సీ కాంటాక్ట్స్: $count / 20"
-        } else {
-            "Saved Emergency Contacts: $count / 20"
-        }
-        val locLink = LocationHelper.getCurrentLocationLink(this)
-        tvLocationSummary.text = if (isTe) {
-            "GPS లొకేషన్: $locLink"
-        } else {
-            "GPS Location: $locLink"
+    private fun getSavedContacts(): List<String> {
+        val prefs = getSharedPreferences("only_alert_prefs", Context.MODE_PRIVATE)
+        val raw = prefs.getString("emergency_contacts", "") ?: ""
+        return raw.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(20)
+            .ifEmpty { listOf("112") }
+    }
+
+    private fun sendEmergencySmsWithLocation() {
+        val locLink = getCurrentLocationLink()
+        val msg = "ONLY ALERT SHAKE SOS! నాకు సహాయం కావాలి.\nLocation: $locLink"
+        val contacts = getSavedContacts()
+
+        try {
+            val smsManager = getSystemService(SmsManager::class.java)
+            for (number in contacts) {
+                smsManager.sendTextMessage(number, null, msg, null, null)
+            }
+        } catch (_: Exception) {
         }
     }
 
-    private fun startProtectionService() {
-        val svcIntent = Intent(this, OnlyAlertForegroundService::class.java)
+    private fun getCurrentLocationLink(): String {
+        return try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val loc: Location? = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            if (loc != null) {
+                "https://maps.google.com/?q=${loc.latitude},${loc.longitude}"
+            } else {
+                "https://maps.google.com/?q=16.7,81.7"
+            }
+        } catch (_: Exception) {
+            "https://maps.google.com/?q=16.7,81.7"
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        return NotificationCompat.Builder(this, "only_alert_channel")
+            .setContentTitle("Only Alert")
+            .setContentText("Background & Screen-Off Shake SOS Active")
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "only_alert_channel",
+                "Only Alert Protection",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setSound(null, AudioAttributes.Builder().build())
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun scheduleWatchdogAlarm() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(applicationContext, BootReceiver::class.java).apply {
+                action = "com.onlyalert.safety.CHECK_SERVICE"
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getBroadcast(applicationContext, 909, intent, flags)
+            am.setExactAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 60_000L,
+                pi
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restartSelf() {
+        val restartIntent = Intent(applicationContext, OnlyAlertForegroundService::class.java)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svcIntent)
+                ContextCompat.startForegroundService(applicationContext, restartIntent)
             } else {
-                startService(svcIntent)
+                startService(restartIntent)
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun requestAllRequiredPermissions() {
-        val needed = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.SEND_SMS,
-            Manifest.permission.READ_CONTACTS
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        val missing = needed.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), permissionRequestCode)
-        }
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        restartSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
-    private fun requestBatteryOptimizationExemption() {
+    override fun onDestroy() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                }
-            }
+            sensorManager.unregisterListener(this)
         } catch (_: Exception) {
         }
+        restartSelf()
+        super.onDestroy()
     }
 
-    private fun showContactsDialog() {
-        val isTe = PrefsManager.getLanguage(this) != "en"
-        val currentList = PrefsManager.getContacts(this)
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(36, 20, 36, 12)
-        }
-
-        val etName = EditText(this).apply {
-            hint = if (isTe) "పేరు (ఉదా: అమ్మ, నాన్న)" else "Name (e.g. Mom, Dad)"
-        }
-        val etPhone = EditText(this).apply {
-            hint = if (isTe) "ఫోన్ నంబర్ (ఉదా: 9876543210)" else "Phone number (e.g. 9876543210)"
-            inputType = android.text.InputType.TYPE_CLASS_PHONE
-        }
-
-        val listInfo = TextView(this).apply {
-            text = if (currentList.isEmpty()) {
-                if (isTe) "ఇంకా కాంటాక్ట్స్ లేవు (${currentList.size}/20)" else "No contacts yet (${currentList.size}/20)"
-            } else {
-                val lines = currentList.mapIndexed { idx, c -> "${idx + 1}. ${c.name} - ${c.phone}" }.joinToString("\n")
-                "${if (isTe) "సేవ్ అయినవి" else "Saved"} (${currentList.size}/20):\n$lines"
-            }
-            setPadding(0, 12, 0, 0)
-        }
-
-        container.addView(etName)
-        container.addView(etPhone)
-        container.addView(listInfo)
-
-        AlertDialog.Builder(this)
-            .setTitle(if (isTe) "కాంటాక్ట్స్ జోడించండి (గరిష్టం 20)" else "Add Contact (Max 20)")
-            .setView(container)
-            .setPositiveButton(if (isTe) "సేవ్ చేయండి" else "Save") { _, _ ->
-                val (ok, msg) = PrefsManager.addContact(this, etName.text.toString(), etPhone.text.toString())
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                refreshSummaryUi()
-                if (ok) showContactsDialog()
-            }
-            .setNeutralButton(if (isTe) "చివరిది తొలగించు" else "Remove Last") { _, _ ->
-                val list = PrefsManager.getContacts(this)
-                if (list.isNotEmpty()) {
-                    PrefsManager.removeContactAt(this, list.lastIndex)
-                    Toast.makeText(this, if (isTe) "తొలగించబడింది" else "Removed", Toast.LENGTH_SHORT).show()
-                    refreshSummaryUi()
-                }
-            }
-            .setNegativeButton(if (isTe) "మూసివేయి" else "Close", null)
-            .show()
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 }
