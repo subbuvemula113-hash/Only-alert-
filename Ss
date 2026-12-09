@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OnlyAlert" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#E11D48</item>
+        <item name="colorSecondary">#F43F75</item>
+        <item name="android:statusBarColor">#120612</item>
+        <item name="android:navigationBarColor">#120612</item>
+    </style>
+</resources>
