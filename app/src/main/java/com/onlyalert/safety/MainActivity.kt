@@ -258,3 +258,8 @@ class OnlyAlertForegroundService : Service(), SensorEventListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
+
+
+    
+            
